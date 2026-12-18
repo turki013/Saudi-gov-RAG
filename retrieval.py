@@ -7,7 +7,7 @@ tested on its own (see tests/test_retrieval.py).
 import re
 import unicodedata
 from collections import defaultdict
-
+import ollama
 # Empirical cutoff on the ChromaDB (squared L2) distance of the closest
 # BGE-M3 chunk. It was picked by eyeballing distances on the current
 # corpus, not derived from a labelled calibration set, so treat it as a
@@ -15,7 +15,45 @@ from collections import defaultdict
 # whenever the corpus or the embedding model changes. It only gates
 # out-of-scope questions; it does not guarantee the generated answer is
 # correct.
-DISTANCE_THRESHOLD = 660.0
+SCOPE_PROMPT = """صنّف الشكوى التالية برقم واحد فقط (1 أو 2 أو 3 أو 0):
+1 = وزارة الموارد البشرية (راتب، عقد عمل، فصل تعسفي، إجازة، تأمينات، ساعات عمل، فترة تجربة، نقل رقم؟ لا!).
+2 = وزارة التجارة (متجر، توصيل، منتج مقلد، غش، ضمان سيارة/وكالة، عيب مصنعي في جوال أو سلعة، فسخ عقد شراء، تخفيضات، مطعم).
+3 = هيئة الاتصالات (إنترنت، باقة نت، شريحة جوال، فاتورة شركة اتصالات، رسائل تسويقية مزعجة، نقل رقم لمشغل آخر، تفعيل خدمة بدون طلب).
+0 = خارج النطاق (جوازات، مرور، حادث سيارة، سرقة سيارة، مستشفى، مدرسة، بنك، جيران/بناء ملحق/بلدية).
+
+أمثلة سريعة:
+- وكالة ترفض تصلح سيارتي تحت الضمان -> 2
+- اشتريت جوال وطلع فيه عيب مصنعي -> 2
+- أبي أنقل رقمي لمشغل ثاني -> 3
+- الجار بنى ملحق مخالف -> 0
+
+السؤال: {query}
+الرقم:"""
+
+SCOPE_ENTITY_MAP = {
+    "1": "وزارة الموارد البشرية والتنمية الاجتماعية",
+    "2": "وزارة التجارة",
+    "3": "هيئة الاتصالات والفضاء والتقنية",
+}
+
+
+def classify_entity(query: str, model: str = "qwen2.5:3b") -> str | None:
+    resp = ollama.chat(
+        model=model,
+        messages=[{"role": "user", "content": SCOPE_PROMPT.format(query=query)}],
+        options={"temperature": 0.0, "num_predict": 3},
+    )
+    ans = resp["message"]["content"].strip()
+    for code, entity_name in SCOPE_ENTITY_MAP.items():
+        if code in ans:
+            return entity_name
+    return None
+
+
+def is_in_scope(query: str, model: str = "qwen2.5:3b") -> bool:
+    return classify_entity(query, model) is not None
+
+DISTANCE_THRESHOLD = 0.70
 
 # Arabic diacritics (tashkeel) and superscript alef.
 _DIACRITICS = re.compile(r"[\u064b-\u0652\u0670]")

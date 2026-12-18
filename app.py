@@ -15,7 +15,10 @@ SUPPORTED_ENTITIES = "وزارة الموارد البشرية والتنمية 
 @st.cache_resource
 def get_collection():
     client = chromadb.PersistentClient(path="./chroma_db")
-    return client.get_or_create_collection(name="saudi_gov_rag")
+    return client.get_or_create_collection(
+    name="saudi_gov_rag",
+    metadata={"hnsw:space": "cosine"}
+)
 
 collection = get_collection()
 

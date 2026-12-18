@@ -6,12 +6,15 @@ Run from the repo root:  python -m unittest discover -s tests
 import os
 import sys
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from retrieval import (  # noqa: E402
     DISTANCE_THRESHOLD,
     aggregate_entity_scores,
+    classify_entity,
+    is_in_scope,
     normalize_arabic,
     pick_entity,
     rrf_merge,
@@ -71,6 +74,25 @@ class TestEntityAggregation(unittest.TestCase):
 class TestThreshold(unittest.TestCase):
     def test_threshold_is_a_positive_number(self):
         self.assertGreater(DISTANCE_THRESHOLD, 0)
+
+
+class TestEntityClassification(unittest.TestCase):
+    @patch("retrieval.ollama.chat")
+    def test_classifies_to_official_entity_name(self, chat):
+        chat.return_value = {"message": {"content": "2"}}
+
+        self.assertEqual(classify_entity("شكوى على متجر"), "وزارة التجارة")
+        self.assertEqual(chat.call_args.kwargs["options"], {
+            "temperature": 0.0,
+            "num_predict": 3,
+        })
+
+    @patch("retrieval.ollama.chat")
+    def test_out_of_scope_classification_returns_none(self, chat):
+        chat.return_value = {"message": {"content": "0"}}
+
+        self.assertIsNone(classify_entity("تجديد جواز"))
+        self.assertFalse(is_in_scope("تجديد جواز"))
 
 
 if __name__ == "__main__":

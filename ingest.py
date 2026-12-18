@@ -135,7 +135,10 @@ def build_records(entity_key, rel_path, content_hash):
 
 def main():
     client = chromadb.PersistentClient(path="./chroma_db")
-    collection = client.get_or_create_collection(name="saudi_gov_rag")
+    collection = client.get_or_create_collection(
+    name="saudi_gov_rag",
+    metadata={"hnsw:space": "cosine"}
+)
 
     sources = discover_sources()
     discovered_paths = {rel.replace(os.sep, "/") for _key, rel in sources}
