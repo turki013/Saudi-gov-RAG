@@ -1,0 +1,60 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+env/
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Streamlit
+.streamlit/secrets.toml
+
+# IDE and editor
+.vscode/
+.idea/
+*.code-workspace
+
+# OS files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Local vector database
+chroma_db/
+
+# Ollama or model caches
+models/
+*.gguf
+
+# Logs and runtime files
+*.log
+logs/
+.cache/
+.pytest_cache/
+.coverage
+coverage.xml
+
+# Temporary files
+*.tmp
+*.bak
+~$*
+
+# Uploaded or generated documents
+uploads/
+tmp/
