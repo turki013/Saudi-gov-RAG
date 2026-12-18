@@ -3,9 +3,14 @@ import chromadb
 import ollama
 from rank_bm25 import BM25Okapi
 
+from retrieval import DISTANCE_THRESHOLD, pick_entity, rrf_merge, tokenize
+
 st.set_page_config(page_title="موجّه الشكاوى الذكي", page_icon="⚖️", layout="centered")
 st.title("⚖️ موجّه الشكاوى الحكومية الذكي (RAG)")
-st.caption("مدعوم بـ Llama 3.2 + BGE-M3 + Hybrid Search (ChromaDB & BM25)")
+st.caption("مدعوم بـ Qwen2.5 3B + BGE-M3 + Hybrid Search (ChromaDB & BM25) — كل شيء محلي")
+
+# الجهات المدعومة فعلياً في قاعدة المعرفة الحالية (تطابق ENTITY_MAP في ingest.py)
+SUPPORTED_ENTITIES = "وزارة الموارد البشرية والتنمية الاجتماعية، وزارة التجارة، هيئة الاتصالات والفضاء والتقنية"
 
 @st.cache_resource
 def get_collection():
@@ -16,42 +21,73 @@ collection = get_collection()
 
 @st.cache_data
 def load_corpus():
-    all_data = collection.get()
+    all_data = collection.get(include=["documents", "metadatas"])
+    ids = all_data["ids"]
     docs = all_data["documents"]
     metas = all_data["metadatas"]
-    tokenized = [doc.split() for doc in docs]
+    tokenized = [tokenize(doc) for doc in docs]
     bm25 = BM25Okapi(tokenized) if docs else None
-    return docs, metas, bm25
+    return ids, docs, metas, bm25
 
-documents, metadatas, bm25 = load_corpus()
+chunk_ids, documents, metadatas, bm25 = load_corpus()
+id_to_index = {chunk_id: i for i, chunk_id in enumerate(chunk_ids)}
+id_to_entity = {
+    chunk_id: (meta or {}).get("entity", "")
+    for chunk_id, meta in zip(chunk_ids, metadatas)
+}
 
-def hybrid_search(query, top_k=4):
+def hybrid_search(query, top_k=4, candidates=10):
+    """Vector top-N + BM25 top-N merged with RRF.
+
+    Returns (results, best_distance, routing) where results is a list of
+    (document, metadata) pairs and routing is the entity/channel/url
+    decided by aggregating RRF scores per entity — not by the LLM.
+    """
     if not documents:
-        return [], 999.0
-    
-    # 1. البحث الدلالي (BGE-M3 ممتاز لربط العامية بالفصحى)
+        return [], float("inf"), None
+
+    # 1. البحث الدلالي (BGE-M3 يربط العامية بالفصحى بشكل جيد)
     q_emb = ollama.embeddings(model="bge-m3", prompt=query)["embedding"]
     vec_res = collection.query(
         query_embeddings=[q_emb],
-        n_results=top_k,
-        include=["documents", "metadatas", "distances"]
+        n_results=min(candidates, len(documents)),
+        include=["distances"],
     )
+    vector_ranking = vec_res["ids"][0]
     distances = vec_res["distances"][0]
-    best_distance = distances[0] if distances else 999.0
-    
-    # 2. البحث بالكلمات المفتاحية (BM25)
-    bm25_scores = bm25.get_scores(query.split())
-    top_bm25_idx = sorted(range(len(bm25_scores)), key=lambda i: bm25_scores[i], reverse=True)[:2]
+    best_distance = distances[0] if distances else float("inf")
 
-    # دمج النتائج مع إعطاء الأولوية للبحث الدلالي
-    combined = {}
-    for doc, meta in zip(vec_res["documents"][0], vec_res["metadatas"][0]):
-        combined[doc] = meta
-    for idx in top_bm25_idx:
-        if documents[idx] not in combined:
-            combined[documents[idx]] = metadatas[idx]
+    # 2. البحث بالكلمات المفتاحية (BM25) مع تطبيع عربي خفيف
+    bm25_scores = bm25.get_scores(tokenize(query))
+    bm25_ranking = [
+        chunk_ids[i]
+        for i in sorted(range(len(bm25_scores)), key=lambda i: bm25_scores[i], reverse=True)
+        if bm25_scores[i] > 0
+    ][:candidates]
 
-    return list(combined.items())[:top_k], best_distance
+    # 3. الدمج بـ RRF على مستوى الـchunk id، فتصل نتائج BM25 القوية
+    #    للسياق بدل أن تُقصّ بعد نتائج الـvector.
+    merged = rrf_merge([vector_ranking, bm25_ranking])
+
+    # الجهة تُحسم بتجميع نقاط RRF لكل جهة على كامل المرشحين المدمجين.
+    entity = pick_entity(merged, id_to_entity)
+    routing = None
+    if entity:
+        for chunk_id, _score in merged:
+            meta = metadatas[id_to_index[chunk_id]] or {}
+            if meta.get("entity") == entity:
+                routing = {
+                    "entity": entity,
+                    "channel": meta.get("channel", ""),
+                    "url": meta.get("url", ""),
+                }
+                break
+
+    results = [
+        (documents[id_to_index[chunk_id]], metadatas[id_to_index[chunk_id]] or {})
+        for chunk_id, _score in merged[:top_k]
+    ]
+    return results, best_distance, routing
 
 user_complaint = st.text_area(
     "اكتب مشكلتك أو شكواك بالعامية:",
@@ -61,19 +97,29 @@ user_complaint = st.text_area(
 if st.button("وجهني للجهة المختصة", type="primary"):
     if user_complaint.strip():
         with st.spinner("جاري البحث في المواد النظامية..."):
-            results, best_dist = hybrid_search(user_complaint, top_k=4)
-            st.caption(f"🔍 درجة البعد الدلالي (Distance): {best_dist:.2f}")
-            
-            if not results or best_dist > 660:
-                st.warning("عذراً، هذه الشكوى خارج نطاق الجهات والأنظمة المسجلة حالياً في قاعدة البيانات (الموارد البشرية، التجارة، الاتصالات، ساما).")
+            if not documents:
+                st.error("قاعدة المعرفة فارغة. شغّل `python ingest.py` أولاً ثم أعد تشغيل الواجهة.")
             else:
-                context = ""
-                for i, (doc, meta) in enumerate(results, 1):
-                    src_file = meta.get("source_file", "الموقع الرسمي")
-                    page = meta.get("page", "1")
-                    context += f"\n[مرجع {i}] الجهة: {meta['entity']} | القناة: {meta['channel']} | المصدر: {src_file} (صفحة {page})\nالنص: {doc}\n"
+                results, best_dist, routing = hybrid_search(user_complaint, top_k=4)
+                st.caption(f"🔍 درجة البعد الدلالي (Distance): {best_dist:.2f}")
 
-                prompt = f"""أنت مستشار قانوني سعودي ذكي لتوجيه الشكاوى. اقرأ المراجع الرسمية التالية بعناية واستخدمها للرد على شكوى المستخدم.
+                if not results or routing is None or best_dist > DISTANCE_THRESHOLD:
+                    st.warning(
+                        "عذراً، هذه الشكوى خارج نطاق الجهات المسجلة حالياً في قاعدة البيانات "
+                        f"({SUPPORTED_ENTITIES})."
+                    )
+                else:
+                    context = ""
+                    for i, (doc, meta) in enumerate(results, 1):
+                        src_file = meta.get("source_file", "الموقع الرسمي")
+                        page = meta.get("page", "1")
+                        context += f"\n[مرجع {i}] الجهة: {meta.get('entity', '')} | المصدر: {src_file} (صفحة {page})\nالنص: {doc}\n"
+
+                    prompt = f"""أنت مساعد عربي يشرح للمستخدم أين يرفع شكواه، اعتماداً على المراجع الرسمية المسترجعة فقط. لست مستشاراً قانونياً ولا تقدم استشارة قانونية ملزمة.
+
+الجهة المختصة حُددت برمجياً من نتائج البحث وهي: {routing['entity']}
+قناة رفع الشكوى: {routing['channel']}
+هذه الجهة والقناة ثابتتان: لا تغيّرهما ولا تقترح جهة أخرى.
 
 المراجع الرسمية المسترجعة:
 {context}
@@ -82,35 +128,35 @@ if st.button("وجهني للجهة المختصة", type="primary"):
 {user_complaint}
 
 التعليمات:
-- حدد الجهة المختصة وقناة رفع الشكوى من المراجع أعلاه.
-- استخرج أي مواد أو أحكام ذات صلة من النصوص المسترجعة (مثل فترة التجربة، ساعات العمل، الأجور، أو حماية المستهلك) واذكر اسم الملف ورقم الصفحة.
-- إذا كانت المراجع تتعلق بجهة مختلفة تماماً عن موضوع الشكوى (مثل البناء والبلديات أو المرور)، قل بوضوح: "عذراً، هذه الشكوى خارج نطاق الجهات المسجلة حالياً في قاعدة البيانات."
+- اشرح باختصار لماذا هذه الجهة هي المختصة، مستنداً فقط إلى المراجع أعلاه، واذكر اسم الملف ورقم الصفحة عند الاستشهاد.
+- لا تضف مواد أو أحكاماً أو أرقاماً غير موجودة في المراجع. إذا لم تكفِ المراجع لشرح نقطة ما، قل ذلك صراحة بدل التخمين.
+- صِغ مسودة شكوى قصيرة من كلام المستخدم نفسه دون إضافة وقائع جديدة.
 
 اكتب الرد باللغة العربية وبالتنسيق التالي:
-1. **الجهة المختصة:** 
-2. **السند النظامي:** 
-3. **طريقة رفع الشكوى:** 
-4. **صياغة جاهزة للشكوى:** 
+1. **الجهة المختصة:** {routing['entity']}
+2. **السند النظامي من المراجع:**
+3. **طريقة رفع الشكوى:** {routing['channel']}
+4. **صياغة جاهزة للشكوى:**
 """
-                response = ollama.chat(
-                    model="qwen2.5:3b", 
-                    messages=[{"role": "user", "content": prompt}],
-                    options={
-                        "temperature": 0.1,      # يمنع التأليف والهلوسة
-                        "repeat_penalty": 1.2,   # يمنع تكرار الجمل نهائياً
-                        "num_predict": 400       # يحدد طول الرد عشان ما يطول ويخبط
-                    }
-                )
-                
-                st.markdown(response["message"]["content"])
-                
-                st.divider()
-                st.subheader("📚 المصادر والصفحات المسترجعة:")
-                for doc, meta in results:
-                    src_file = meta.get("source_file", "الموقع الرسمي")
-                    page = meta.get("page", "1")
-                    with st.expander(f"📌 {meta['entity']} — {src_file} (صفحة {page})"):
-                        st.write(doc)
-                        source_url = meta.get("url", "")
-                        if source_url:
-                            st.markdown(f"🔗 **الرابط الرسمي:** [{source_url}]({source_url})")
+                    response = ollama.chat(
+                        model="qwen2.5:3b",
+                        messages=[{"role": "user", "content": prompt}],
+                        options={
+                            "temperature": 0.1,      # يقلل العشوائية، ولا يمنع الهلوسة بحد ذاته
+                            "repeat_penalty": 1.2,   # يقلل تكرار الجمل
+                            "num_predict": 400       # يحدد طول الرد
+                        }
+                    )
+
+                    st.markdown(response["message"]["content"])
+
+                    st.divider()
+                    st.subheader("📚 المصادر والصفحات المسترجعة:")
+                    for doc, meta in results:
+                        src_file = meta.get("source_file", "الموقع الرسمي")
+                        page = meta.get("page", "1")
+                        with st.expander(f"📌 {meta.get('entity', '')} — {src_file} (صفحة {page})"):
+                            st.write(doc)
+                            source_url = meta.get("url", "")
+                            if source_url:
+                                st.markdown(f"🔗 **الرابط الرسمي:** [{source_url}]({source_url})")
