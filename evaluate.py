@@ -1,21 +1,21 @@
-"""Evaluate entity routing through the same hybrid path as app.py.
+"""Evaluate entity routing through the shared routing path.
 
-Measures Top-1 entity accuracy (the entity picked by aggregating RRF
-scores over vector top-10 + BM25 top-10) plus out-of-scope rejection
-via DISTANCE_THRESHOLD, and prints every case's best distance so the
-threshold can be calibrated instead of guessed.
+Measures Top-1 entity accuracy over 30 dialectal cases by calling
+retrieval.route_query — the same function the Streamlit UI uses —
+and prints every case's best distance so the distance threshold can
+be calibrated instead of guessed.
 
-Requires a populated chroma_db (run ingest.py first) and Ollama with
-bge-m3. No result is hard-coded here: run it to get real numbers.
+Requires a populated chroma_db (run ingest.py first) and a local
+Ollama instance with the bge-m3 and qwen2.5:3b models. No result is
+hard-coded here: run it to get real numbers.
 """
 
 import sys
 from collections import defaultdict
 import chromadb
-import ollama
 from rank_bm25 import BM25Okapi
 
-from retrieval import DISTANCE_THRESHOLD, classify_entity, pick_entity, rrf_merge, tokenize
+from retrieval import DISTANCE_THRESHOLD, route_query, tokenize
 
 HRSD = "وزارة الموارد البشرية والتنمية الاجتماعية"
 MC = "وزارة التجارة"
@@ -63,40 +63,6 @@ TEST_CASES = [
 ]
 
 
-def hybrid_route(collection, chunk_ids, documents, metadatas, bm25, query, candidates=10):
-    """Same routing path as app.py; returns (predicted_entity, best_distance)."""
-    q_emb = ollama.embeddings(model="bge-m3", prompt=query)["embedding"]
-    routed_entity = classify_entity(query)
-    where = {"entity": routed_entity} if routed_entity is not None else None
-    vec_res = collection.query(
-        query_embeddings=[q_emb],
-        n_results=min(candidates, len(documents)),
-        where=where,
-        include=["distances"],
-    )
-    vector_ranking = vec_res["ids"][0]
-    distances = vec_res["distances"][0]
-    best_distance = distances[0] if distances else float("inf")
-    if routed_entity is None:
-        return OUT_OF_SCOPE, best_distance
-    bm25_scores = bm25.get_scores(tokenize(query))
-    id_to_entity = {
-        chunk_id: (meta or {}).get("entity", "")
-        for chunk_id, meta in zip(chunk_ids, metadatas)
-    }
-    bm25_ranking = [
-        chunk_ids[i]
-        for i in sorted(range(len(bm25_scores)), key=lambda i: bm25_scores[i], reverse=True)
-        if bm25_scores[i] > 0 and id_to_entity.get(chunk_ids[i]) == routed_entity
-    ][:candidates]
-
-    merged = rrf_merge([vector_ranking, bm25_ranking])
-    entity = pick_entity(merged, id_to_entity)
-    if entity is None or best_distance > DISTANCE_THRESHOLD:
-        return OUT_OF_SCOPE, best_distance
-    return entity, best_distance
-
-
 def main():
     client = chromadb.PersistentClient(path="./chroma_db")
     collection = client.get_or_create_collection(
@@ -122,8 +88,16 @@ def main():
     out_scope_distances = []
 
     for i, case in enumerate(TEST_CASES, start=1):
-        predicted, best_dist = hybrid_route(
-            collection, chunk_ids, documents, metadatas, bm25, case["query"])
+        routing = route_query(
+            case["query"],
+            collection=collection,
+            chunk_ids=chunk_ids,
+            documents=documents,
+            metadatas=metadatas,
+            bm25=bm25,
+        )
+        predicted = routing["entity"] or OUT_OF_SCOPE
+        best_dist = routing["best_distance"]
         expected = case["expected"]
         is_ok = predicted == expected
 
