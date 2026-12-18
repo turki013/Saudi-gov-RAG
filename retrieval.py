@@ -1,20 +1,16 @@
-"""Pure retrieval helpers shared by app.py and evaluate.py.
+"""Shared routing and retrieval logic for app.py and evaluate.py.
 
-No Streamlit/Ollama/ChromaDB imports here, so this module can be unit
-tested on its own (see tests/test_retrieval.py).
+Both entry points route a query through :func:`route_query`, so the
+path measured by the evaluation is the path served by the UI. The
+classifier and embedding calls are injectable and Ollama is imported
+lazily, which keeps this module unit-testable without a running
+Ollama instance (see tests/test_retrieval.py).
 """
 
 import re
 import unicodedata
 from collections import defaultdict
-import ollama
-# Empirical cutoff on the ChromaDB (squared L2) distance of the closest
-# BGE-M3 chunk. It was picked by eyeballing distances on the current
-# corpus, not derived from a labelled calibration set, so treat it as a
-# heuristic: re-calibrate it (evaluate.py prints per-case distances)
-# whenever the corpus or the embedding model changes. It only gates
-# out-of-scope questions; it does not guarantee the generated answer is
-# correct.
+
 SCOPE_PROMPT = """صنّف الشكوى التالية برقم واحد فقط (1 أو 2 أو 3 أو 0):
 1 = وزارة الموارد البشرية (راتب، عقد عمل، فصل تعسفي، إجازة، تأمينات، ساعات عمل، فترة تجربة، نقل رقم؟ لا!).
 2 = وزارة التجارة (متجر، توصيل، منتج مقلد، غش، ضمان سيارة/وكالة، عيب مصنعي في جوال أو سلعة، فسخ عقد شراء، تخفيضات، مطعم).
@@ -37,22 +33,51 @@ SCOPE_ENTITY_MAP = {
 }
 
 
-def classify_entity(query: str, model: str = "qwen2.5:3b") -> str | None:
-    resp = ollama.chat(
+# Arabic-Indic and Eastern Arabic-Indic digits, normalized before parsing.
+_ARABIC_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
+# A standalone scope code: a single digit 0-3 that is not part of a
+# longer number, so "10" or "12" never parse as code 1 or 2.
+_SCOPE_CODE = re.compile(r"(?<!\d)([0-3])(?!\d)")
+
+
+def parse_scope_code(answer) -> str | None:
+    """Return the entity for the first standalone scope code in a reply.
+
+    Codes 1-3 map to entities via SCOPE_ENTITY_MAP; code 0 (out of
+    scope), a missing code, or digits embedded in a longer number
+    return None.
+    """
+    match = _SCOPE_CODE.search(str(answer or "").translate(_ARABIC_DIGITS))
+    if not match:
+        return None
+    return SCOPE_ENTITY_MAP.get(match.group(1))
+
+
+def classify_entity(query: str, model: str = "qwen2.5:3b", chat=None) -> str | None:
+    """Classify a complaint to a supported entity, or None if out of scope."""
+    if chat is None:
+        import ollama
+
+        chat = ollama.chat
+    resp = chat(
         model=model,
         messages=[{"role": "user", "content": SCOPE_PROMPT.format(query=query)}],
         options={"temperature": 0.0, "num_predict": 3},
     )
-    ans = resp["message"]["content"].strip()
-    for code, entity_name in SCOPE_ENTITY_MAP.items():
-        if code in ans:
-            return entity_name
-    return None
+    return parse_scope_code(resp["message"]["content"])
 
 
-def is_in_scope(query: str, model: str = "qwen2.5:3b") -> bool:
-    return classify_entity(query, model) is not None
+def is_in_scope(query: str, model: str = "qwen2.5:3b", chat=None) -> bool:
+    return classify_entity(query, model, chat=chat) is not None
 
+
+# Empirical cutoff on the ChromaDB cosine distance of the closest
+# BGE-M3 chunk. It is a heuristic calibrated on the current corpus,
+# not a general constant: re-calibrate it (evaluate.py prints
+# per-case distances) whenever the corpus or embedding model changes.
+# It is a secondary gate only; scope classification is the primary
+# out-of-scope decision, and neither guarantees the generated answer
+# is correct.
 DISTANCE_THRESHOLD = 0.70
 
 # Arabic diacritics (tashkeel) and superscript alef.
@@ -143,3 +168,98 @@ def pick_entity(scored_ids, id_to_entity):
     """Return the top entity by aggregated RRF score, or None."""
     ranked = aggregate_entity_scores(scored_ids, id_to_entity)
     return ranked[0][0] if ranked else None
+
+
+def _default_embed(query):
+    import ollama
+
+    return ollama.embeddings(model="bge-m3", prompt=query)["embedding"]
+
+
+def route_query(query, *, collection, chunk_ids, documents, metadatas, bm25,
+                classify=None, embed=None, top_k=4, candidates=10,
+                threshold=DISTANCE_THRESHOLD):
+    """Route a query to an entity and retrieve its supporting chunks.
+
+    This is the single routing path used by both the Streamlit UI
+    (app.py) and the evaluation (evaluate.py):
+
+    1. ``classify`` maps the query to a supported entity, or None for
+       out of scope.
+    2. Vector search (ChromaDB) and BM25 are both restricted to the
+       classified entity and merged with RRF.
+    3. A best cosine distance above ``threshold`` is out of scope.
+
+    ``classify`` and ``embed`` are injectable for testing; they
+    default to the local Qwen2.5 3B scope router and BGE-M3
+    embeddings via Ollama. Returns a dict with ``entity`` (None when
+    out of scope), ``channel``, ``url``, ``results`` (a list of
+    ``(document, metadata)`` pairs, empty when out of scope) and
+    ``best_distance`` (the closest vector distance, reported even
+    for out-of-scope queries so callers can inspect it).
+    """
+    classify = classify or classify_entity
+    embed = embed or _default_embed
+    outcome = {
+        "entity": None,
+        "channel": "",
+        "url": "",
+        "results": [],
+        "best_distance": float("inf"),
+    }
+    if not documents:
+        return outcome
+
+    routed_entity = classify(query)
+    where = {"entity": routed_entity} if routed_entity is not None else None
+    vec_res = collection.query(
+        query_embeddings=[embed(query)],
+        n_results=min(candidates, len(documents)),
+        where=where,
+        include=["distances"],
+    )
+    vector_ranking = vec_res["ids"][0] if vec_res["ids"] else []
+    distances = vec_res["distances"][0] if vec_res["distances"] else []
+    outcome["best_distance"] = distances[0] if distances else float("inf")
+
+    if routed_entity is None or outcome["best_distance"] > threshold:
+        return outcome
+
+    id_to_index = {chunk_id: i for i, chunk_id in enumerate(chunk_ids)}
+    id_to_entity = {
+        chunk_id: (meta or {}).get("entity", "")
+        for chunk_id, meta in zip(chunk_ids, metadatas)
+    }
+
+    bm25_ranking = []
+    if bm25 is not None:
+        bm25_scores = bm25.get_scores(tokenize(query))
+        bm25_ranking = [
+            chunk_ids[i]
+            for i in sorted(range(len(bm25_scores)),
+                            key=lambda i: bm25_scores[i], reverse=True)
+            if bm25_scores[i] > 0
+            and id_to_entity.get(chunk_ids[i]) == routed_entity
+        ][:candidates]
+
+    merged = rrf_merge([vector_ranking, bm25_ranking])
+    entity = pick_entity(merged, id_to_entity)
+    if entity is None:
+        return outcome
+
+    results = [
+        (documents[id_to_index[chunk_id]],
+         metadatas[id_to_index[chunk_id]] or {})
+        for chunk_id, _score in merged[:top_k]
+        if chunk_id in id_to_index
+    ]
+    if not results:
+        return outcome
+
+    outcome.update(
+        entity=entity,
+        channel=results[0][1].get("channel", ""),
+        url=results[0][1].get("url", ""),
+        results=results,
+    )
+    return outcome
