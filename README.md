@@ -175,8 +175,8 @@ RAG/
 </div>
 
 ```bash
-git clone <repository-url>
-cd RAG
+git clone https://github.com/turki013/Saudi-gov-RAG
+cd Saudi-gov-RAG
 
 python -m venv .venv
 .venv\Scripts\activate
